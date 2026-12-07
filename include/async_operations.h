@@ -153,6 +153,7 @@ public:
     bool deferralActive();
     bool isClosed();
     void setServing();
+    void stopWaking();
     void establishDeferral(std::shared_ptr<AsyncOperationBlock> block);
     void push(std::shared_ptr<AsyncOperationBlock> block);
     void drain(UA_Server* server);
@@ -162,6 +163,7 @@ public:
 
     static void serverCancelCallback(UA_Server* server, const void* out);
     static void drainCallback(UA_Server* server, void* data);
+    static void wakeCallback(void* application, void* context);
     static AsyncOperations* fromServer(UA_Server* server);
 
 private:
@@ -173,6 +175,11 @@ private:
     bool                                                m_serving;
     bool                                                m_closed;
     unsigned int                                        m_inflight;
+    // Wakes the EventLoop when a worker completes an operation, so that drain() runs at once instead of at the next
+    // periodic drain (see push()). m_wake is re-armed only by wakeCallback, when the EventLoop has dequeued it.
+    UA_DelayedCallback                                  m_wake;
+    bool                                                m_wakeEnabled;   // guarded by m_queueMutex
+    bool                                                m_wakeScheduled; // guarded by m_queueMutex
 };
 
 class AsyncReadHandle

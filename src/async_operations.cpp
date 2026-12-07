@@ -123,8 +123,15 @@ AsyncOperations::AsyncOperations(UA_Server* server):
     m_server(server),
     m_serving(false),
     m_closed(false),
-    m_inflight(0)
-{}
+    m_inflight(0),
+    m_wakeEnabled(false),
+    m_wakeScheduled(false)
+{
+    m_wake.next = nullptr;
+    m_wake.callback = &AsyncOperations::wakeCallback;
+    m_wake.application = server;
+    m_wake.context = this;
+}
 
 bool AsyncOperations::deferralActive()
 {
@@ -142,6 +149,13 @@ void AsyncOperations::setServing()
 {
     std::lock_guard<std::mutex> lock(m_queueMutex);
     m_serving = true;
+    m_wakeEnabled = true;
+}
+
+void AsyncOperations::stopWaking()
+{
+    std::lock_guard<std::mutex> lock(m_queueMutex);
+    m_wakeEnabled = false;
 }
 
 void AsyncOperations::establishDeferral(std::shared_ptr<AsyncOperationBlock> block)
@@ -159,6 +173,21 @@ void AsyncOperations::push(std::shared_ptr<AsyncOperationBlock> block)
     if (!m_closed)
         m_queue.push_back(block);
     --m_inflight;
+    // Called from a worker thread. Without a wake-up, the result would wait until the EventLoop wakes up for another
+    // reason (network event or the periodic drain), i.e. up to the drain period, for every asynchronous operation.
+    // Same mechanism as open62541's own async manager: addDelayedCallback is lock-free and cancel() only writes to
+    // the EventLoop's self-pipe, so both are safe from any thread. If the EventLoop is not waiting, cancel() does
+    // nothing, but the delayed callback still runs at the start of its next iteration, before it waits.
+    if (m_wakeEnabled && !m_wakeScheduled && !m_queue.empty())
+    {
+        UA_EventLoop* el = UA_Server_getConfig(m_server)->eventLoop;
+        if (el)
+        {
+            m_wakeScheduled = true;
+            el->addDelayedCallback(el, &m_wake);
+            el->cancel(el);
+        }
+    }
     m_queueCv.notify_all();
 }
 
@@ -215,6 +244,16 @@ void AsyncOperations::serverCancelCallback(UA_Server* server, const void* out)
 void AsyncOperations::drainCallback(UA_Server* server, void* data)
 {
     static_cast<AsyncOperations*>(data)->drain(server);
+}
+
+void AsyncOperations::wakeCallback(void* application, void* context)
+{
+    AsyncOperations* self = static_cast<AsyncOperations*>(context);
+    {
+        std::lock_guard<std::mutex> lock(self->m_queueMutex);
+        self->m_wakeScheduled = false;
+    }
+    self->drain(static_cast<UA_Server*>(application));
 }
 
 AsyncOperations* AsyncOperations::fromServer(UA_Server* server)

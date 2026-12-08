@@ -92,6 +92,8 @@ void UaServer::runThread()
         UA_Server_run_iterate(m_server, true);
         m_asyncOperations->drain(m_server);
     }
+    // No new wake-ups once the loop has stopped: the EventLoop is about to be shut down and freed.
+    m_asyncOperations->stopWaking();
     UA_StatusCode status = UA_Server_run_shutdown(m_server);
     if (status != UA_STATUSCODE_GOOD)
     {
